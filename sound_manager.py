@@ -5,10 +5,15 @@ RU: Библиотека звуков: метаданные в SQLite + ауди
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
 from pathlib import Path
 from typing import Any
+
+# Split filename/nickname (and multi-word tags) into alphanumeric tokens for suggest-tags.
+# RU: Режет имя файла/никнейм (и многословные теги) на буквенно-цифровые токены для suggest-tags.
+_TAG_TOKEN_RE = re.compile(r"[0-9A-Za-zА-Яа-яЁё]+", re.UNICODE)
 
 ALLOWED_EXTENSIONS = {".mp3", ".wav", ".flac", ".m4a"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -252,6 +257,73 @@ class SoundManager:
                 if key and key not in seen:
                     seen[key] = text
         return sorted(seen.values(), key=lambda t: t.casefold())
+
+    @staticmethod
+    def _tokenize_for_tag_match(*parts: str | None) -> str:
+        """Join filename stem / nickname parts into a space-separated token string.
+        RU: Склеивает stem файла / никнейм в строку токенов через пробел.
+
+        Non-alphanumeric separators become spaces so `loud_sfx-meme.mp3` and tag
+        `sfx` share the same token boundary model.
+        RU: Небуквенно-цифровые разделители → пробелы, чтобы `loud_sfx-meme.mp3`
+        и тег `sfx` совпадали по границам токенов.
+        """
+        chunks: list[str] = []
+        for part in parts:
+            if part is None:
+                continue
+            text = str(part).strip()
+            if not text:
+                continue
+            tokens = _TAG_TOKEN_RE.findall(text.casefold())
+            if tokens:
+                chunks.extend(tokens)
+        return " ".join(chunks)
+
+    def suggest_tags(
+        self,
+        *,
+        filename: str | None = None,
+        nickname: str | None = None,
+    ) -> list[str]:
+        """Suggest existing library tags matching filename and/or nickname.
+        RU: Предлагает существующие теги библиотеки по совпадению с именем файла и/или никнеймом.
+
+        Case-insensitive token match against the filename stem and nickname
+        (e.g. tag `sfx` matches `loud_sfx.mp3`). Multi-word tags match a
+        contiguous token sequence. Returns canonical library spellings; never
+        invents new tags. Callers must let the user confirm before save.
+        RU: Сопоставление без учёта регистра по stem файла и никнейму
+        (например тег `sfx` → `loud_sfx.mp3`). Многословные теги — непрерывная
+        последовательность токенов. Возвращает каноническое написание из
+        библиотеки; новые теги не придумывает. Перед сохранением пользователь
+        должен подтвердить.
+        """
+        available = self.list_all_tags()
+        if not available:
+            return []
+
+        stem: str | None = None
+        if filename is not None and str(filename).strip():
+            # Use stem only — extension is never a tag signal.
+            # RU: Только stem — расширение никогда не сигнал для тега.
+            stem = Path(str(filename).strip()).stem
+
+        hay = self._tokenize_for_tag_match(stem, nickname)
+        if not hay:
+            return []
+
+        # Pad with spaces so multi-token needles match with boundaries.
+        # RU: Пробелы по краям, чтобы многотокенные иглы совпадали по границам.
+        hay_padded = f" {hay} "
+        suggested: list[str] = []
+        for tag in available:
+            needle = self._tokenize_for_tag_match(tag)
+            if not needle:
+                continue
+            if f" {needle} " in hay_padded:
+                suggested.append(tag)
+        return suggested
 
     def list_tracks(
         self,

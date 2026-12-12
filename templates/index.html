@@ -264,6 +264,47 @@
       padding: 4px 10px;
       font-size: 0.78rem;
     }
+
+    /* Upload tag suggestions (SOU-34): chips are advisory until clicked.
+       RU: Подсказки тегов при загрузке (SOU-34): чипы рекомендательные до клика. */
+    .tag-suggest {
+      display: grid;
+      gap: 6px;
+      margin-top: 4px;
+    }
+    .tag-suggest[hidden] { display: none; }
+    .tag-suggest .suggest-head {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .tag-suggest .suggest-label {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.78rem;
+    }
+    .tag-suggest .suggest-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    button.suggest-chip {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      background: rgba(61, 184, 160, 0.08);
+      border-color: rgba(61, 184, 160, 0.3);
+      color: #9fd9cd;
+    }
+    button.suggest-chip.in-tags {
+      opacity: 0.55;
+    }
+    button.suggest-apply-all {
+      padding: 4px 10px;
+      font-size: 0.78rem;
+    }
     .item .tags-empty {
       margin-top: 6px;
       color: var(--muted);
@@ -391,6 +432,15 @@
           <div class="field">
             <label for="tags">Теги (через запятую, необязательно)</label>
             <input id="tags" name="tags" type="text" placeholder="sfx, meme, intro">
+            <!-- SOU-34: suggestions from existing tags vs filename/nickname; click to confirm.
+                 RU: SOU-34: подсказки из существующих тегов по имени файла/никнейму; клик = подтверждение. -->
+            <div id="tag-suggest" class="tag-suggest" hidden>
+              <div class="suggest-head">
+                <p id="tag-suggest-label" class="suggest-label">Предложенные теги (нажмите, чтобы добавить)</p>
+                <button id="btn-suggest-apply-all" class="ghost suggest-apply-all" type="button">Добавить все</button>
+              </div>
+              <div id="tag-suggest-chips" class="suggest-chips" aria-label="Suggested tags"></div>
+            </div>
           </div>
           <div class="row" style="align-items:center;">
             <!-- Default ON: meme/sfx packs vary wildly; opt out per upload if needed.
@@ -574,6 +624,17 @@
     const trackSortSelect = document.getElementById("track-sort");
     const tagFilterChips = document.getElementById("tag-filter-chips");
     const btnClearTagFilter = document.getElementById("btn-clear-tag-filter");
+    const uploadFileInput = document.getElementById("file");
+    const uploadNicknameInput = document.getElementById("nickname");
+    const uploadTagsInput = document.getElementById("tags");
+    const tagSuggestBox = document.getElementById("tag-suggest");
+    const tagSuggestChips = document.getElementById("tag-suggest-chips");
+    const btnSuggestApplyAll = document.getElementById("btn-suggest-apply-all");
+    /** Latest suggested tags for the upload form (not auto-applied).
+        RU: Последние предложенные теги формы загрузки (не применяются сами). */
+    let uploadSuggestedTags = [];
+    let suggestTagsTimer = null;
+    let suggestTagsSeq = 0;
 
     function toast(message, isError = false) {
       toastEl.textContent = message;
@@ -639,6 +700,135 @@
       }
       return data;
     }
+
+    /**
+     * Parse the upload tags input into a trimmed list (comma-separated).
+     * RU: Парсит поле тегов загрузки в обрезанный список (через запятую).
+     */
+    function parseTagsInput(raw) {
+      return String(raw || "")
+        .split(",")
+        .map(t => t.trim())
+        .filter(Boolean);
+    }
+
+    /**
+     * Write tags back into the upload input (comma + space), preserving order/dedupe.
+     * RU: Пишет теги обратно в поле загрузки (запятая + пробел), без дублей, с порядком.
+     */
+    function setUploadTags(tags) {
+      const seen = new Set();
+      const next = [];
+      for (const tag of tags) {
+        const fold = String(tag).toLowerCase();
+        if (!fold || seen.has(fold)) continue;
+        seen.add(fold);
+        next.push(String(tag).trim());
+      }
+      uploadTagsInput.value = next.join(", ");
+      renderUploadTagSuggestions(uploadSuggestedTags);
+    }
+
+    /**
+     * Add one suggested tag into the tags field (user confirmation).
+     * RU: Добавляет один предложенный тег в поле (подтверждение пользователем).
+     */
+    function acceptSuggestedTag(tag) {
+      const current = parseTagsInput(uploadTagsInput.value);
+      const fold = String(tag).toLowerCase();
+      if (!current.some(t => t.toLowerCase() === fold)) current.push(tag);
+      setUploadTags(current);
+    }
+
+    /**
+     * Render suggestion chips; click accepts into the tags field (never auto-fills).
+     * RU: Рисует чипы подсказок; клик добавляет в поле тегов (без автозаполнения).
+     */
+    function renderUploadTagSuggestions(suggested) {
+      uploadSuggestedTags = Array.isArray(suggested) ? suggested.slice() : [];
+      tagSuggestChips.innerHTML = "";
+      if (!uploadSuggestedTags.length) {
+        tagSuggestBox.hidden = true;
+        return;
+      }
+      tagSuggestBox.hidden = false;
+      const inTags = new Set(parseTagsInput(uploadTagsInput.value).map(t => t.toLowerCase()));
+      for (const tag of uploadSuggestedTags) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "suggest-chip";
+        btn.textContent = tag;
+        const already = inTags.has(String(tag).toLowerCase());
+        if (already) {
+          btn.classList.add("in-tags");
+          btn.disabled = true;
+          btn.title = "Уже в поле тегов";
+        } else {
+          btn.title = "Добавить тег";
+          btn.onclick = () => acceptSuggestedTag(tag);
+        }
+        tagSuggestChips.appendChild(btn);
+      }
+      const pending = uploadSuggestedTags.filter(t => !inTags.has(String(t).toLowerCase()));
+      btnSuggestApplyAll.hidden = pending.length === 0;
+      btnSuggestApplyAll.disabled = pending.length === 0;
+    }
+
+    /**
+     * Fetch tag suggestions for the current file + nickname (SOU-34).
+     * RU: Запрашивает подсказки тегов для текущего файла + никнейма (SOU-34).
+     */
+    async function refreshUploadTagSuggestions() {
+      const file = uploadFileInput.files && uploadFileInput.files[0];
+      const filename = file ? file.name : "";
+      const nickname = uploadNicknameInput.value || "";
+      if (!filename && !nickname.trim()) {
+        renderUploadTagSuggestions([]);
+        return;
+      }
+      const seq = ++suggestTagsSeq;
+      const params = new URLSearchParams();
+      if (filename) params.set("filename", filename);
+      if (nickname.trim()) params.set("nickname", nickname.trim());
+      try {
+        const data = await api(`/api/tracks/suggest-tags?${params.toString()}`);
+        if (seq !== suggestTagsSeq) return;
+        renderUploadTagSuggestions(data.suggestedTags || []);
+      } catch (_) {
+        if (seq !== suggestTagsSeq) return;
+        renderUploadTagSuggestions([]);
+      }
+    }
+
+    /** Debounce nickname typing before hitting suggest-tags.
+        RU: Debounce ввода никнейма перед запросом suggest-tags. */
+    function scheduleUploadTagSuggestions() {
+      if (suggestTagsTimer) clearTimeout(suggestTagsTimer);
+      suggestTagsTimer = setTimeout(() => {
+        suggestTagsTimer = null;
+        refreshUploadTagSuggestions().catch(() => {});
+      }, 200);
+    }
+
+    uploadFileInput.addEventListener("change", () => {
+      refreshUploadTagSuggestions().catch(() => {});
+    });
+    uploadNicknameInput.addEventListener("input", scheduleUploadTagSuggestions);
+    uploadTagsInput.addEventListener("input", () => {
+      renderUploadTagSuggestions(uploadSuggestedTags);
+    });
+    btnSuggestApplyAll.addEventListener("click", () => {
+      const current = parseTagsInput(uploadTagsInput.value);
+      const foldSet = new Set(current.map(t => t.toLowerCase()));
+      for (const tag of uploadSuggestedTags) {
+        const fold = String(tag).toLowerCase();
+        if (!foldSet.has(fold)) {
+          current.push(tag);
+          foldSet.add(fold);
+        }
+      }
+      setUploadTags(current);
+    });
 
     /**
      * Render existing-tag filter chips; toggle updates selectedFilterTags + refresh.
@@ -1095,6 +1285,10 @@
         const keepAuto = autoLoudness ? autoLoudness.checked : true;
         e.target.reset();
         if (autoLoudness) autoLoudness.checked = keepAuto;
+        // Clear suggestions after a successful upload (form reset alone leaves stale chips).
+        // RU: Сбрасываем подсказки после успешной загрузки (один reset оставляет старые чипы).
+        suggestTagsSeq += 1;
+        renderUploadTagSuggestions([]);
         await refreshTracks();
         toast("Трек добавлен");
       } catch (err) { toast(err.message, true); }

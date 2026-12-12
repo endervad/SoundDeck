@@ -243,6 +243,47 @@ def test_index_increments(sound_manager, wav_file_storage):
     assert [t["nickname"] for t in sound_manager.list_tracks()] == ["A", "B"]
 
 
+def test_suggest_tags_from_filename_and_nickname(sound_manager, wav_file_storage):
+    """suggest_tags matches existing library tags against filename stem / nickname.
+    RU: suggest_tags сопоставляет существующие теги библиотеки со stem файла / никнеймом.
+    """
+    sound_manager.add_track(
+        wav_file_storage("seed.wav"), nickname="Seed", tags=["sfx", "Cool Story", "meme"]
+    )
+
+    # Underscore / hyphen tokens in the filename stem.
+    # RU: Токены через _ / - в stem имени файла.
+    by_file = sound_manager.suggest_tags(filename="LOUD_SFX-intro.mp3")
+    assert by_file == ["sfx"]
+
+    # Nickname can match multi-word tags (contiguous tokens).
+    # RU: Никнейм может совпасть с многословным тегом (непрерывные токены).
+    by_nick = sound_manager.suggest_tags(nickname="My Cool Story clip")
+    assert by_nick == ["Cool Story"]
+
+    # Combined haystack; preserve library spelling / order of list_all_tags filter.
+    # RU: Общий haystack; сохраняем написание из библиотеки / порядок фильтра list_all_tags.
+    both = sound_manager.suggest_tags(
+        filename="meme_pack.wav",
+        nickname="extra sfx",
+    )
+    assert both == ["meme", "sfx"]
+
+    # No invented tags; empty inputs → [].
+    # RU: Не придумывает теги; пустые входы → [].
+    assert sound_manager.suggest_tags(filename="unknown_clip.wav") == []
+    assert sound_manager.suggest_tags() == []
+    assert sound_manager.suggest_tags(filename="sfx.wav", nickname="") == ["sfx"]
+
+    # Extension alone must not match a tag named like an extension.
+    # RU: Одно расширение не должно совпасть с тегом-именем расширения.
+    sound_manager.add_track(
+        wav_file_storage("ext.wav"), nickname="Ext", tags=["wav"]
+    )
+    assert sound_manager.suggest_tags(filename="plain.wav") == []
+    assert sound_manager.suggest_tags(filename="has_wav_token.mp3") == ["wav"]
+
+
 def test_list_tracks_filter_sort_and_tags(sound_manager, wav_file_storage):
     """list_tracks OR-filters by tags; sort by name/index/tag; list_all_tags unique.
     RU: list_tracks OR-фильтрует по тегам; sort name/index/tag; list_all_tags уникален.

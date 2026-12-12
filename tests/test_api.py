@@ -161,6 +161,34 @@ def test_upload_and_update_tags(flask_client):
     assert listed[0]["tags"] == ["x", "y", "z"]
 
 
+def test_suggest_tags_endpoint(flask_client):
+    """GET /api/tracks/suggest-tags returns matching library tags (SOU-34).
+    RU: GET /api/tracks/suggest-tags возвращает совпавшие теги библиотеки (SOU-34).
+    """
+    _upload(flask_client, filename="lib.wav", nickname="Lib", tags="sfx, meme")
+
+    res = flask_client.get(
+        "/api/tracks/suggest-tags",
+        query_string={"filename": "pack_SFX_01.mp3", "nickname": "funny meme"},
+    )
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["ok"] is True
+    assert body["suggestedTags"] == ["meme", "sfx"]
+    assert body["filename"] == "pack_SFX_01.mp3"
+    assert body["nickname"] == "funny meme"
+
+    empty = flask_client.get("/api/tracks/suggest-tags").get_json()
+    assert empty["ok"] is True
+    assert empty["suggestedTags"] == []
+
+    none = flask_client.get(
+        "/api/tracks/suggest-tags",
+        query_string={"filename": "nope.wav"},
+    ).get_json()
+    assert none["suggestedTags"] == []
+
+
 def test_list_tracks_filter_and_sort(flask_client):
     """GET /api/tracks supports tag OR-filter, sort modes, and availableTags.
     RU: GET /api/tracks поддерживает OR-фильтр тегов, режимы sort и availableTags.

@@ -247,6 +247,30 @@ def _register_routes(flask_app: Flask) -> None:
             }
         )
 
+    @flask_app.get("/api/tracks/suggest-tags")
+    def api_suggest_tags():
+        """Suggest existing library tags from filename and/or nickname (SOU-34).
+
+        Query: `filename`, `nickname` (either may be omitted/empty). Response
+        `{ suggestedTags: [...] }` uses library spellings. Suggestions are
+        advisory — the upload form must not apply them without user confirmation.
+        RU: Предлагает существующие теги библиотеки по имени файла и/или никнейму (SOU-34).
+        Query: `filename`, `nickname` (любой может быть пустым). Ответ
+        `{ suggestedTags: [...] }` — написание из библиотеки. Подсказки
+        рекомендательные — форма загрузки не применяет их без подтверждения.
+        """
+        filename = request.args.get("filename") or ""
+        nickname = request.args.get("nickname") or ""
+        suggested = sounds.suggest_tags(filename=filename, nickname=nickname)
+        return jsonify(
+            {
+                "ok": True,
+                "suggestedTags": suggested,
+                "filename": filename,
+                "nickname": nickname,
+            }
+        )
+
     @flask_app.post("/api/tracks")
     def api_add_track():
         """Upload a new audio file (optional nickname/tags/autoLoudness).
