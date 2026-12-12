@@ -183,8 +183,14 @@ def _register_routes(flask_app: Flask) -> None:
     def handle_sound_error(exc: SoundManagerError):
         """Map SoundManagerError to a JSON HTTP error response.
         RU: Преобразует SoundManagerError в JSON HTTP-ответ с ошибкой.
+
+        Optional ``code`` / ``extra`` (e.g. duplicate_track + existingTrack) are merged.
+        RU: Опциональные ``code`` / ``extra`` (напр. duplicate_track + existingTrack) мержатся.
         """
-        return _error(exc.message, exc.status_code)
+        payload_extra = dict(exc.extra or {})
+        if exc.code:
+            payload_extra.setdefault("code", exc.code)
+        return _error(exc.message, exc.status_code, **payload_extra)
 
     @flask_app.errorhandler(QueueFullError)
     def handle_queue_full(exc: QueueFullError):
@@ -254,8 +260,12 @@ def _register_routes(flask_app: Flask) -> None:
 
         autoLoudness measures FFmpeg loudnorm input_i and sets track.volume to
         the global target LUFS without re-encoding the file.
+        Duplicate audio (same SHA-256 content hash) returns HTTP 409 JSON with
+        ``code=duplicate_track`` and a RU ``error`` string for the UI toast.
         RU: autoLoudness меряет FFmpeg loudnorm input_i и ставит track.volume под
         глобальный target LUFS без перекодирования файла.
+        Дубль аудио (тот же SHA-256 content-hash) → HTTP 409 JSON с
+        ``code=duplicate_track`` и RU-строкой ``error`` для тоста UI.
         """
         file = request.files.get("file")
         nickname = request.form.get("nickname")

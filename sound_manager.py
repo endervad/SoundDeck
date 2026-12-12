@@ -4,6 +4,7 @@ RU: Библиотека звуков: метаданные в SQLite + ауди
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
@@ -12,6 +13,15 @@ from typing import Any
 
 ALLOWED_EXTENSIONS = {".mp3", ".wav", ".flac", ".m4a"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+# Uniqueness: SHA-256 of file bytes (stored filename is UUID — original name alone is weak).
+# RU: Уникальность: SHA-256 байтов файла (filename в БД — UUID; одно original_name слабо).
+HASH_CHUNK_BYTES = 1024 * 1024
+# User-facing reject copy (UI toasts API `error` as-is; product UI is RU).
+# EN equivalent: "This track is already in the library".
+# RU: Текст отказа для пользователя (тост показывает `error` как есть; UI на RU).
+# EN-эквивалент: "This track is already in the library".
+DUPLICATE_TRACK_ERROR_RU = "Такой трек уже есть в библиотеке"
+DUPLICATE_TRACK_CODE = "duplicate_track"
 # Per-track playback gain: 1.0 = 100%, up to 2.0 (200%) for quiet clips.
 # RU: Громкость трека: 1.0 = 100%, до 2.0 (200%) для тихих клипов.
 DEFAULT_TRACK_VOLUME = 1.0
@@ -40,13 +50,22 @@ class SoundManagerError(Exception):
     RU: Доменная ошибка с сообщением, удобным для HTTP-ответа.
     """
 
-    def __init__(self, message: str, status_code: int = 400) -> None:
-        """Store message and suggested HTTP status code.
-        RU: Сохраняет сообщение и рекомендуемый HTTP-статус.
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 400,
+        *,
+        code: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        """Store message, suggested HTTP status, optional machine code + extra JSON fields.
+        RU: Сохраняет сообщение, HTTP-статус, опциональный machine-code и extra для JSON.
         """
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+        self.code = code
+        self.extra = dict(extra or {})
 
 
 class SoundManager:
@@ -114,8 +133,8 @@ class SoundManager:
         return conn
 
     def _init_db(self) -> None:
-        """Create tracks/settings tables; migrate volume onto older DBs.
-        RU: Создаёт таблицы tracks/settings; мигрирует volume на старых БД.
+        """Create tracks/settings tables; migrate volume + content_hash on older DBs.
+        RU: Создаёт таблицы tracks/settings; мигрирует volume + content_hash на старых БД.
         """
         with self._connect() as conn:
             conn.execute(
@@ -128,6 +147,7 @@ class SoundManager:
                     nickname TEXT NOT NULL,
                     tags TEXT NOT NULL DEFAULT '[]',
                     volume REAL NOT NULL DEFAULT 1.0,
+                    content_hash TEXT,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
                 """
@@ -135,6 +155,9 @@ class SoundManager:
             # Existing installs created tracks without volume — add it safely.
             # RU: Старые установки создали tracks без volume — добавляем безопасно.
             self._ensure_volume_column(conn)
+            # Content-hash uniqueness for duplicate upload detection (SOU-51).
+            # RU: Уникальность по content-hash для детекта дублей при загрузке (SOU-51).
+            self._ensure_content_hash_column(conn)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS settings (
@@ -144,6 +167,9 @@ class SoundManager:
                 """
             )
             conn.commit()
+        # Hash existing on-disk files so re-uploads of old library audio are caught.
+        # RU: Хешируем существующие файлы на диске, чтобы ловить повторную загрузку старых.
+        self._backfill_content_hashes()
 
     def _ensure_volume_column(self, conn: sqlite3.Connection) -> None:
         """ALTER TABLE ADD volume when upgrading a pre-volume SQLite schema.
@@ -162,6 +188,116 @@ class SoundManager:
             conn.execute(
                 "ALTER TABLE tracks ADD COLUMN volume REAL NOT NULL DEFAULT 1.0"
             )
+
+    def _ensure_content_hash_column(self, conn: sqlite3.Connection) -> None:
+        """ALTER TABLE ADD content_hash + unique index when upgrading older DBs.
+        RU: ALTER TABLE ADD content_hash + уникальный индекс при апгрейде старых БД.
+
+        Idempotent. Multiple NULLs are allowed by SQLite UNIQUE until backfill runs.
+        RU: Идемпотентно. Несколько NULL допустимы в UNIQUE SQLite до backfill.
+        """
+        cols = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(tracks)").fetchall()
+        }
+        if "content_hash" not in cols:
+            conn.execute("ALTER TABLE tracks ADD COLUMN content_hash TEXT")
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_tracks_content_hash
+            ON tracks(content_hash)
+            WHERE content_hash IS NOT NULL
+            """
+        )
+
+    def _backfill_content_hashes(self) -> None:
+        """Compute SHA-256 for library rows missing content_hash when the file exists.
+        RU: Считает SHA-256 для строк без content_hash, если файл на диске есть.
+
+        Skips rows whose file is missing; leaves hash NULL so a later upload of
+        that audio can still be stored (orphan metadata is not treated as a hit).
+        RU: Пропускает строки без файла; hash остаётся NULL — поздняя загрузка
+        того же аудио всё ещё сохранится (осиротевшие метаданные не считаем hit).
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, filename FROM tracks
+                WHERE content_hash IS NULL OR TRIM(content_hash) = ''
+                """
+            ).fetchall()
+            for row in rows:
+                path = self.upload_dir / row["filename"]
+                if not path.is_file():
+                    continue
+                digest = self._hash_file_path(path)
+                # Ignore unique conflicts if two legacy files somehow match.
+                # RU: Игнорируем unique-конфликт, если два legacy-файла вдруг совпали.
+                try:
+                    conn.execute(
+                        "UPDATE tracks SET content_hash = ? WHERE id = ?",
+                        (digest, row["id"]),
+                    )
+                except sqlite3.IntegrityError:
+                    continue
+            conn.commit()
+
+    @staticmethod
+    def _hash_file_path(path: Path) -> str:
+        """SHA-256 hex digest of a file on disk (chunked read).
+        RU: SHA-256 hex-дайджест файла на диске (чтение чанками).
+        """
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(HASH_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    @staticmethod
+    def _hash_file_storage(file_storage) -> str:
+        """SHA-256 hex digest of an upload stream; rewinds the stream afterward.
+        RU: SHA-256 hex-дайджест потока загрузки; после — rewind потока.
+        """
+        digest = hashlib.sha256()
+        stream = file_storage.stream
+        stream.seek(0)
+        while True:
+            chunk = stream.read(HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+        stream.seek(0)
+        return digest.hexdigest()
+
+    def find_track_by_content_hash(self, content_hash: str) -> dict[str, Any] | None:
+        """Return the existing track for a content hash, or None.
+        RU: Возвращает существующий трек по content-hash или None.
+        """
+        digest = (content_hash or "").strip().lower()
+        if not digest:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM tracks WHERE content_hash = ?",
+                (digest,),
+            ).fetchone()
+        return self._row_to_track(row) if row else None
+
+    @staticmethod
+    def duplicate_track_message(existing: dict[str, Any]) -> str:
+        """Build the RU user-facing duplicate message, including display name when known.
+        RU: Собирает RU-сообщение о дубле с отображаемым именем, если оно известно.
+        """
+        label = (
+            str(existing.get("nickname") or existing.get("title") or "").strip()
+            or str(existing.get("originalName") or "").strip()
+        )
+        if label:
+            return f"{DUPLICATE_TRACK_ERROR_RU}: «{label}»"
+        return DUPLICATE_TRACK_ERROR_RU
 
     @staticmethod
     def clamp_volume(raw: Any) -> float:
@@ -205,6 +341,10 @@ class SoundManager:
             created_at = row["created_at"]
         except (KeyError, IndexError):
             created_at = None
+        try:
+            content_hash = row["content_hash"]
+        except (KeyError, IndexError):
+            content_hash = None
         return {
             "id": row["id"],
             "index": row["idx"],
@@ -217,6 +357,9 @@ class SoundManager:
             "url": f"/media/{row['filename']}",
             "path": str(self.upload_dir / row["filename"]),
             "createdAt": created_at,
+            # SHA-256 of audio bytes; used for duplicate upload detection.
+            # RU: SHA-256 байтов аудио; для детекта дублей при загрузке.
+            "contentHash": content_hash,
         }
 
     # Allowed sort keys for list_tracks / GET /api/tracks?sort=
@@ -684,6 +827,32 @@ class SoundManager:
         except (OSError, AttributeError):
             pass
 
+        # Reject byte-identical uploads before writing a second copy to disk.
+        # RU: Отклоняем байт-идентичные загрузки до записи второй копии на диск.
+        try:
+            content_hash = self._hash_file_storage(file_storage)
+        except Exception as exc:  # noqa: BLE001
+            raise SoundManagerError(f"Failed to read file: {exc}", 400) from exc
+
+        existing = self.find_track_by_content_hash(content_hash)
+        if existing is not None:
+            raise SoundManagerError(
+                self.duplicate_track_message(existing),
+                409,
+                code=DUPLICATE_TRACK_CODE,
+                extra={
+                    "existingTrack": {
+                        "id": existing["id"],
+                        "nickname": existing.get("nickname"),
+                        "title": existing.get("title"),
+                        "originalName": existing.get("originalName"),
+                        "filename": existing.get("filename"),
+                        "url": existing.get("url"),
+                        "contentHash": existing.get("contentHash"),
+                    }
+                },
+            )
+
         track_id = uuid.uuid4().hex
         filename = f"{track_id}{suffix}"
         dest = self.upload_dir / filename
@@ -708,24 +877,57 @@ class SoundManager:
         try:
             with self._connect() as conn:
                 idx = self._next_index(conn)
-                conn.execute(
-                    """
-                    INSERT INTO tracks (
-                        id, idx, filename, original_name, nickname, tags, volume
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO tracks (
+                            id, idx, filename, original_name, nickname, tags, volume,
+                            content_hash
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            track_id,
+                            idx,
+                            filename,
+                            original_name,
+                            display_name,
+                            json.dumps(tag_list, ensure_ascii=False),
+                            volume,
+                            content_hash,
+                        ),
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        track_id,
-                        idx,
-                        filename,
-                        original_name,
-                        display_name,
-                        json.dumps(tag_list, ensure_ascii=False),
-                        volume,
-                    ),
-                )
-                conn.commit()
+                    conn.commit()
+                except sqlite3.IntegrityError as exc:
+                    # Race: another upload with the same hash committed first.
+                    # RU: Гонка: другая загрузка с тем же hash уже закоммичена.
+                    conn.rollback()
+                    raced = self.find_track_by_content_hash(content_hash)
+                    if raced is not None:
+                        raise SoundManagerError(
+                            self.duplicate_track_message(raced),
+                            409,
+                            code=DUPLICATE_TRACK_CODE,
+                            extra={
+                                "existingTrack": {
+                                    "id": raced["id"],
+                                    "nickname": raced.get("nickname"),
+                                    "title": raced.get("title"),
+                                    "originalName": raced.get("originalName"),
+                                    "filename": raced.get("filename"),
+                                    "url": raced.get("url"),
+                                    "contentHash": raced.get("contentHash"),
+                                }
+                            },
+                        ) from exc
+                    raise SoundManagerError(
+                        f"Failed to save track metadata: {exc}",
+                        500,
+                    ) from exc
+        except SoundManagerError:
+            if dest.exists():
+                dest.unlink(missing_ok=True)
+            raise
         except Exception:
             if dest.exists():
                 dest.unlink(missing_ok=True)

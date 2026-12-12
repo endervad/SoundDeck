@@ -1083,6 +1083,8 @@
       renderQueue(statusData);
     }
 
+    // Upload create; duplicate content (SHA-256) → API 409 RU error → error toast.
+    // RU: Создание загрузкой; дубль контента (SHA-256) → API 409 RU-ошибка → error-тост.
     document.getElementById("upload-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -1097,7 +1099,11 @@
         if (autoLoudness) autoLoudness.checked = keepAuto;
         await refreshTracks();
         toast("Трек добавлен");
-      } catch (err) { toast(err.message, true); }
+      } catch (err) {
+        // Shows server `error` as-is (duplicate_track is already RU).
+        // RU: Показывает серверный `error` как есть (duplicate_track уже на RU).
+        toast(err.message, true);
+      }
     });
 
     // Save global loudness target; existing volumes stay until «Пересчитать все».

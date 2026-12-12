@@ -95,7 +95,7 @@ def test_patch_tags_and_nickname_api_contract(flask_client):
     created = flask_client.post(
         "/api/tracks",
         data={
-            "file": (io.BytesIO(make_wav_bytes()), "tone.wav"),
+            "file": (io.BytesIO(make_wav_bytes(seed="tone.wav")), "tone.wav"),
             "nickname": "ModalTrack",
             "tags": "seed",
         },
@@ -155,7 +155,7 @@ def live_app_url(tmp_library):
         res = client.post(
             "/api/tracks",
             data={
-                "file": (io.BytesIO(make_wav_bytes()), "live.wav"),
+                "file": (io.BytesIO(make_wav_bytes(seed="live.wav")), "live.wav"),
                 "nickname": "LiveSeed",
                 "tags": "old",
             },

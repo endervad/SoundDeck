@@ -33,7 +33,7 @@ def _upload(client, filename: str = "tone.wav", nickname: str | None = "Tone"):
     """POST a multipart library track for bug-regression fixtures.
     RU: POST multipart-трека библиотеки для фикстур регрессии багов.
     """
-    data = {"file": (io.BytesIO(make_wav_bytes()), filename)}
+    data = {"file": (io.BytesIO(make_wav_bytes(seed=filename)), filename)}
     if nickname is not None:
         data["nickname"] = nickname
     return client.post(

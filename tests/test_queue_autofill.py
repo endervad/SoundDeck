@@ -25,12 +25,18 @@ def _seed_tracks(
     """Upload n tiny wav tracks; optional shared tags.
     RU: Загружает n крошечных wav-треков; опционально общие теги.
     """
-    payload = wav_bytes if wav_bytes is not None else make_wav_bytes()
+    tag_key = ",".join(tags or []) or "none"
     out = []
     for i in range(n):
+        # Distinct bytes per (tags, index) unless the caller pinned shared wav_bytes.
+        # RU: Разные байты на (теги, индекс), если вызывающий не зафиксировал общий wav_bytes.
+        name = f"t-{tag_key}-{i}.wav"
+        payload = (
+            wav_bytes if wav_bytes is not None else make_wav_bytes(seed=name)
+        )
         storage = FileStorage(
             stream=io.BytesIO(payload),
-            filename=f"t{i}.wav",
+            filename=name,
             content_type="audio/wav",
         )
         track = sounds.add_track(
@@ -221,7 +227,7 @@ def test_api_enable_autofill_enqueues_from_library(flask_client):
     up = flask_client.post(
         "/api/tracks",
         data={
-            "file": (io.BytesIO(make_wav_bytes()), "fill.wav"),
+            "file": (io.BytesIO(make_wav_bytes(seed="fill.wav")), "fill.wav"),
             "nickname": "FillMe",
         },
         content_type="multipart/form-data",

@@ -13,12 +13,27 @@ import pytest
 from tests.helpers import make_wav_bytes
 
 
-def _upload(client, filename: str = "tone.wav", nickname: str | None = "Tone", tags: str = ""):
+def _upload(
+    client,
+    filename: str = "tone.wav",
+    nickname: str | None = "Tone",
+    tags: str = "",
+    *,
+    seed: str | None = None,
+):
     """POST a multipart track upload to /api/tracks.
     RU: POST multipart-загрузки трека на /api/tracks.
+
+    ``seed`` defaults to ``filename`` so different names get distinct audio bytes
+    (content-hash uniqueness). Pass the same seed to assert duplicate rejection.
+    RU: ``seed`` по умолчанию = ``filename``, чтобы разные имена давали разное аудио
+    (уникальность по content-hash). Один и тот же seed — для проверки отказа дубля.
     """
+    # Default seed mixes filename + nickname so multi-upload tests stay unique.
+    # RU: Seed по умолчанию смешивает filename + nickname, чтобы мульти-загрузки оставались уникальными.
+    effective_seed = seed if seed is not None else f"{filename}|{nickname or ''}"
     data = {
-        "file": (io.BytesIO(make_wav_bytes()), filename),
+        "file": (io.BytesIO(make_wav_bytes(seed=effective_seed)), filename),
     }
     if nickname is not None:
         data["nickname"] = nickname
@@ -139,6 +154,56 @@ def test_tracks_crud_and_media(flask_client):
     deleted = flask_client.delete(f"/api/tracks/{track_id}")
     assert deleted.status_code == 200
     assert flask_client.get("/api/tracks").get_json()["tracks"] == []
+
+
+def test_upload_duplicate_content_returns_json_409(flask_client):
+    """POST /api/tracks rejects byte-identical audio with clear RU JSON error.
+    RU: POST /api/tracks отклоняет байт-идентичное аудио с ясным RU JSON-ошибкой.
+
+    Contract: HTTP 409, ok=false, code=duplicate_track, error starts with the RU
+    constant and names the existing track; existingTrack.id matches the first row.
+    UI toasts ``error`` as-is (see upload-form submit handler).
+    RU: Контракт: HTTP 409, ok=false, code=duplicate_track, error начинается с RU-
+    константы и называет существующий трек; existingTrack.id = первая строка.
+    UI показывает ``error`` как есть (см. submit обработчик upload-form).
+    """
+    from sound_manager import DUPLICATE_TRACK_CODE, DUPLICATE_TRACK_ERROR_RU
+
+    first = _upload(flask_client, filename="a.wav", nickname="Alpha", seed="dup-payload")
+    assert first.status_code == 201
+    track = first.get_json()["track"]
+    assert track["contentHash"]
+
+    # Same bytes, different original filename + nickname → still a duplicate.
+    # RU: Те же байты, другое original filename + nickname → всё равно дубль.
+    dup = _upload(flask_client, filename="b.wav", nickname="Beta", seed="dup-payload")
+    assert dup.status_code == 409
+    assert dup.content_type.startswith("application/json")
+    body = dup.get_json()
+    assert body["ok"] is False
+    assert body["code"] == DUPLICATE_TRACK_CODE
+    assert body["error"].startswith(DUPLICATE_TRACK_ERROR_RU)
+    assert "Alpha" in body["error"]
+    assert body["existingTrack"]["id"] == track["id"]
+    assert body["existingTrack"]["nickname"] == "Alpha"
+    assert flask_client.get("/api/tracks").get_json()["tracks"] == [track]
+
+    # Different audio content is accepted even with a reused display nickname.
+    # RU: Другое аудио принимается даже при повторном никнейме.
+    other = _upload(flask_client, filename="c.wav", nickname="Alpha", seed="other-payload")
+    assert other.status_code == 201
+    assert len(flask_client.get("/api/tracks").get_json()["tracks"]) == 2
+
+
+def test_index_duplicate_upload_ui_contract(flask_client):
+    """Index HTML wires upload errors (incl. duplicate RU) into the error toast.
+    RU: HTML главной показывает ошибки загрузки (вкл. RU дубля) в error-тосте.
+    """
+    html = flask_client.get("/").data.decode("utf-8")
+    assert 'id="upload-form"' in html
+    assert 'api("/api/tracks"' in html
+    assert "toast(err.message, true)" in html
+    assert "duplicate" in html.lower() or "дубл" in html.lower()
 
 
 def test_upload_and_update_tags(flask_client):

@@ -95,24 +95,29 @@ def queue_service():
 
 @pytest.fixture
 def wav_bytes():
-    """Raw WAV bytes used by upload fixtures.
-    RU: Сырые байты WAV для фикстур загрузки.
+    """Raw WAV bytes used by upload fixtures (default seed).
+    RU: Сырые байты WAV для фикстур загрузки (seed по умолчанию).
     """
-    return make_wav_bytes()
+    return make_wav_bytes(seed="default")
 
 
 @pytest.fixture
-def wav_file_storage(wav_bytes):
+def wav_file_storage():
     """Factory that builds Werkzeug FileStorage WAV uploads.
     RU: Фабрика Werkzeug FileStorage для WAV-загрузок.
+
+    Each filename gets distinct audio bytes so multi-track tests do not trip
+    content-hash duplicate detection (SOU-51).
+    RU: Каждое имя файла даёт свои байты аудио, чтобы мульти-трек тесты не
+    спотыкались о детект дублей по content-hash (SOU-51).
     """
 
-    def _factory(filename: str = "tone.wav") -> FileStorage:
-        """Create a FileStorage with the shared WAV payload.
-        RU: Создаёт FileStorage с общим WAV-содержимым.
+    def _factory(filename: str = "tone.wav", *, seed: str | None = None) -> FileStorage:
+        """Create a FileStorage; ``seed`` defaults to ``filename`` for unique content.
+        RU: Создаёт FileStorage; ``seed`` по умолчанию = ``filename`` для уникального контента.
         """
         return FileStorage(
-            stream=io.BytesIO(wav_bytes),
+            stream=io.BytesIO(make_wav_bytes(seed=seed if seed is not None else filename)),
             filename=filename,
             content_type="audio/wav",
         )

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from sound_manager import SoundManagerError
+from tests.helpers import make_wav_bytes
 
 
 def test_add_list_and_stable_id(sound_manager, wav_file_storage):
@@ -230,6 +231,99 @@ def test_reject_unsupported_extension(sound_manager, wav_file_storage):
     with pytest.raises(SoundManagerError) as exc:
         sound_manager.add_track(wav_file_storage("notes.txt"))
     assert exc.value.status_code == 400
+
+
+def test_add_track_rejects_duplicate_content_hash(sound_manager, wav_file_storage):
+    """Byte-identical uploads are rejected; different content with same name is allowed.
+    RU: Байт-идентичные загрузки отклоняются; разный контент с тем же именем — ок.
+
+    Uniqueness is SHA-256 of file bytes (not nickname / stored UUID filename).
+    RU: Уникальность — SHA-256 байтов файла (не никнейм / не UUID filename в БД).
+    """
+    from sound_manager import DUPLICATE_TRACK_CODE, DUPLICATE_TRACK_ERROR_RU
+
+    first = sound_manager.add_track(
+        wav_file_storage("boom.wav", seed="same-audio"),
+        nickname="Boom",
+    )
+    assert first["contentHash"]
+    assert len(sound_manager.list_tracks()) == 1
+
+    with pytest.raises(SoundManagerError) as exc:
+        sound_manager.add_track(
+            wav_file_storage("other-name.wav", seed="same-audio"),
+            nickname="Other",
+        )
+    assert exc.value.status_code == 409
+    assert exc.value.code == DUPLICATE_TRACK_CODE
+    assert DUPLICATE_TRACK_ERROR_RU in exc.value.message
+    assert "Boom" in exc.value.message
+    assert exc.value.extra["existingTrack"]["id"] == first["id"]
+    # No second file / row was created.
+    # RU: Вторая копия файла / строки не создана.
+    assert len(sound_manager.list_tracks()) == 1
+    assert len(list(Path(sound_manager.upload_dir).glob("*.wav"))) == 1
+
+    # Same original filename but different bytes must still succeed.
+    # RU: То же original filename, но другие байты — всё ещё успех.
+    second = sound_manager.add_track(
+        wav_file_storage("boom.wav", seed="different-audio"),
+        nickname="Boom2",
+    )
+    assert second["id"] != first["id"]
+    assert second["contentHash"] != first["contentHash"]
+    assert len(sound_manager.list_tracks()) == 2
+
+
+def test_content_hash_backfill_on_legacy_schema(tmp_path, wav_file_storage):
+    """Opening a pre-hash DB adds content_hash and backfills from on-disk files.
+    RU: Открытие БД без hash добавляет content_hash и заполняет его с диска.
+    """
+    import hashlib
+    import sqlite3
+
+    from sound_manager import SoundManager
+
+    db_path = tmp_path / "legacy.db"
+    upload_dir = tmp_path / "uploads"
+    upload_dir.mkdir()
+    audio = make_wav_bytes(seed="legacy-backfill")
+    (upload_dir / "legacy1.wav").write_bytes(audio)
+    expected = hashlib.sha256(audio).hexdigest()
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE tracks (
+                id TEXT PRIMARY KEY,
+                idx INTEGER NOT NULL UNIQUE,
+                filename TEXT NOT NULL UNIQUE,
+                original_name TEXT NOT NULL,
+                nickname TEXT NOT NULL,
+                tags TEXT NOT NULL DEFAULT '[]',
+                volume REAL NOT NULL DEFAULT 1.0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO tracks (id, idx, filename, original_name, nickname, tags)
+            VALUES ('legacy1', 1, 'legacy1.wav', 'legacy.wav', 'Legacy', '[]')
+            """
+        )
+        conn.commit()
+
+    manager = SoundManager(upload_dir=upload_dir, db_path=db_path)
+    track = manager.get_track("legacy1")
+    assert track is not None
+    assert track["contentHash"] == expected
+
+    # Re-uploading the same bytes hits the backfilled hash.
+    # RU: Повторная загрузка тех же байтов попадает в backfill-hash.
+    with pytest.raises(SoundManagerError) as exc:
+        manager.add_track(wav_file_storage("again.wav", seed="legacy-backfill"))
+    assert exc.value.status_code == 409
 
 
 def test_index_increments(sound_manager, wav_file_storage):

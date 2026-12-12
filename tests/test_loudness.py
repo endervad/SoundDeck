@@ -189,7 +189,7 @@ def test_api_settings_and_auto_loudness_upload(flask_client):
         created = flask_client.post(
             "/api/tracks",
             data={
-                "file": (io.BytesIO(make_wav_bytes()), "norm.wav"),
+                "file": (io.BytesIO(make_wav_bytes(seed="norm.wav")), "norm.wav"),
                 "nickname": "Norm",
                 "autoLoudness": "1",
             },
@@ -201,7 +201,7 @@ def test_api_settings_and_auto_loudness_upload(flask_client):
     plain = flask_client.post(
         "/api/tracks",
         data={
-            "file": (io.BytesIO(make_wav_bytes()), "plain.wav"),
+            "file": (io.BytesIO(make_wav_bytes(seed="plain.wav")), "plain.wav"),
             "nickname": "Plain",
             "autoLoudness": "0",
         },
@@ -256,7 +256,7 @@ def test_api_recompute_volumes_updates_queue(flask_client):
     created = flask_client.post(
         "/api/tracks",
         data={
-            "file": (io.BytesIO(make_wav_bytes()), "batch.wav"),
+            "file": (io.BytesIO(make_wav_bytes(seed="batch.wav")), "batch.wav"),
             "nickname": "Batch",
             "autoLoudness": "0",
         },
