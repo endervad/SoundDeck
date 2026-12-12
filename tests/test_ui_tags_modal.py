@@ -88,6 +88,34 @@ def test_now_playing_progress_helpers_in_index(flask_client):
     assert "durationSec" in html
 
 
+def test_upload_progress_bar_contract_in_index(flask_client):
+    """Index upload form shows byte progress (XHR onprogress) then a processing stage.
+    RU: Форма загрузки показывает прогресс байтов (XHR onprogress), затем этап обработки.
+    """
+    html = _html(flask_client)
+
+    assert 'id="upload-form"' in html
+    assert 'id="upload-progress"' in html
+    assert 'id="upload-progress-bar"' in html
+    assert 'id="upload-progress-label"' in html
+    assert 'id="upload-submit"' in html
+    assert "function setUploadProgress" in html
+    assert "function uploadTrackWithProgress" in html
+    # Byte % via XHR upload.onprogress; fetch cannot report upload progress.
+    # RU: % байтов через XHR upload.onprogress; fetch не умеет прогресс загрузки.
+    assert "xhr.upload.onprogress" in html
+    assert 'onProgress({ phase: "processing" })' in html or "phase: \"processing\"" in html
+    assert "Обработка…" in html
+    assert "Загрузка…" in html
+    # Submit uses the XHR helper, not bare fetch/api for multipart create.
+    # RU: Submit идёт через XHR-хелпер, не через голый fetch/api для multipart create.
+    assert "uploadTrackWithProgress(fd" in html
+    assert re.search(
+        r'upload-form[\s\S]*?uploadTrackWithProgress',
+        html,
+    ) or "await uploadTrackWithProgress" in html
+
+
 def test_patch_tags_and_nickname_api_contract(flask_client):
     """PATCH nickname/tags (incl. invalid tags and missing track) via API.
     RU: PATCH никнейма/тегов (включая невалидные теги и отсутствующий трек) через API.

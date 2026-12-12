@@ -184,6 +184,43 @@
       border-bottom: 1px solid var(--line);
     }
 
+    /* Upload: byte progress then server processing (loudnorm etc.).
+       RU: Загрузка: прогресс байтов, затем обработка на сервере (loudnorm и т.п.). */
+    .upload-progress {
+      display: none;
+      gap: 6px;
+      margin-top: 2px;
+    }
+    .upload-progress.active {
+      display: grid;
+    }
+    .upload-progress-track {
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid var(--line);
+      overflow: hidden;
+    }
+    .upload-progress-bar {
+      height: 100%;
+      width: 0%;
+      border-radius: inherit;
+      background: linear-gradient(90deg, rgba(232, 162, 58, 0.85), rgba(61, 184, 160, 0.9));
+      transition: width 0.12s ease-out;
+    }
+    .upload-progress-bar.indeterminate {
+      width: 35% !important;
+      animation: upload-indeterminate 1.1s ease-in-out infinite;
+    }
+    @keyframes upload-indeterminate {
+      0% { transform: translateX(-120%); }
+      100% { transform: translateX(320%); }
+    }
+    .upload-progress-label {
+      color: var(--muted);
+      font-size: 0.82rem;
+    }
+
     .list { list-style: none; margin: 0; padding: 0; }
     .item {
       display: grid;
@@ -402,7 +439,15 @@
           </div>
           <p class="hint" style="margin:0 0 8px;">При включении измеряет LUFS (FFmpeg) и ставит volume под глобальную цель — без перекодирования.</p>
           <div class="row">
-            <button class="primary" type="submit">Добавить</button>
+            <button id="upload-submit" class="primary" type="submit">Добавить</button>
+          </div>
+          <!-- Byte upload + processing stages (XHR upload.onprogress).
+               RU: Этапы загрузки байтов + обработки (XHR upload.onprogress). -->
+          <div id="upload-progress" class="upload-progress" aria-live="polite" hidden>
+            <div class="upload-progress-track" aria-hidden="true">
+              <div id="upload-progress-bar" class="upload-progress-bar"></div>
+            </div>
+            <div id="upload-progress-label" class="upload-progress-label">Загрузка…</div>
           </div>
         </form>
         <!-- Sort + filter by existing tags (GET /api/tracks?sort=&tag=).
@@ -638,6 +683,92 @@
         throw new Error(msg);
       }
       return data;
+    }
+
+    const uploadProgress = document.getElementById("upload-progress");
+    const uploadProgressBar = document.getElementById("upload-progress-bar");
+    const uploadProgressLabel = document.getElementById("upload-progress-label");
+    const uploadSubmitBtn = document.getElementById("upload-submit");
+
+    /**
+     * Show/hide the upload progress UI for byte upload vs server processing.
+     * RU: Показать/скрыть UI прогресса для загрузки байтов vs обработки на сервере.
+     *
+     * @param {null|{phase:"upload",ratio?:number,indeterminate?:boolean}|{phase:"processing"}} state
+     */
+    function setUploadProgress(state) {
+      if (!uploadProgress || !uploadProgressBar || !uploadProgressLabel) return;
+      if (!state) {
+        uploadProgress.classList.remove("active");
+        uploadProgress.hidden = true;
+        uploadProgressBar.classList.remove("indeterminate");
+        uploadProgressBar.style.width = "0%";
+        uploadProgressLabel.textContent = "Загрузка…";
+        return;
+      }
+      uploadProgress.hidden = false;
+      uploadProgress.classList.add("active");
+      if (state.phase === "processing" || state.indeterminate) {
+        // Processing, or upload without a computable total (FormData quirk).
+        // RU: Обработка, либо загрузка без вычислимого total (особенность FormData).
+        uploadProgressBar.classList.add("indeterminate");
+        uploadProgressBar.style.width = "35%";
+        uploadProgressLabel.textContent =
+          state.phase === "processing" ? "Обработка…" : "Загрузка…";
+        return;
+      }
+      uploadProgressBar.classList.remove("indeterminate");
+      const ratio = Math.max(0, Math.min(1, Number(state.ratio) || 0));
+      const pct = Math.round(ratio * 100);
+      uploadProgressBar.style.width = `${pct}%`;
+      uploadProgressLabel.textContent = `Загрузка… ${pct}%`;
+    }
+
+    /**
+     * POST multipart track via XHR so upload.onprogress can drive the bar;
+     * after the body is sent, switch to a processing stage until the response.
+     * RU: POST multipart трека через XHR, чтобы upload.onprogress крутил полосу;
+     * после отправки тела — этап обработки до ответа сервера.
+     */
+    function uploadTrackWithProgress(formData, { onProgress } = {}) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/api/tracks");
+        xhr.setRequestHeader("Accept", "application/json");
+        xhr.upload.onprogress = (e) => {
+          if (!onProgress) return;
+          if (e.lengthComputable && e.total > 0) {
+            onProgress({
+              phase: "upload",
+              loaded: e.loaded,
+              total: e.total,
+              ratio: e.loaded / e.total,
+            });
+          } else {
+            // Some browsers omit totals for FormData — keep an indeterminate upload cue.
+            // RU: Часть браузеров не даёт total для FormData — оставляем неопределённый индикатор.
+            onProgress({ phase: "upload", ratio: 0, indeterminate: true });
+          }
+        };
+        xhr.upload.onload = () => {
+          // Request body finished; server may still be running loudnorm etc.
+          // RU: Тело запроса ушло; сервер ещё может считать loudnorm и т.п.
+          if (onProgress) onProgress({ phase: "processing" });
+        };
+        xhr.onload = () => {
+          let data = null;
+          try { data = JSON.parse(xhr.responseText || "null"); } catch (_) { data = null; }
+          if (xhr.status >= 200 && xhr.status < 300 && !(data && data.ok === false)) {
+            resolve(data);
+            return;
+          }
+          const msg = (data && data.error) || `HTTP ${xhr.status}`;
+          reject(new Error(msg));
+        };
+        xhr.onerror = () => reject(new Error("Network error"));
+        xhr.onabort = () => reject(new Error("Upload aborted"));
+        xhr.send(formData);
+      });
     }
 
     /**
@@ -1090,14 +1221,23 @@
       // Unchecked checkboxes are omitted from FormData — send explicit 0/1.
       // RU: Снятый checkbox не попадает в FormData — шлём явный 0/1.
       fd.set("autoLoudness", autoLoudness && autoLoudness.checked ? "1" : "0");
+      if (uploadSubmitBtn) uploadSubmitBtn.disabled = true;
+      setUploadProgress({ phase: "upload", ratio: 0 });
       try {
-        await api("/api/tracks", { method: "POST", body: fd });
+        // XHR (not fetch): need upload.onprogress for byte %; then processing until JSON.
+        // RU: XHR (не fetch): нужен upload.onprogress для % байтов; затем обработка до JSON.
+        await uploadTrackWithProgress(fd, { onProgress: setUploadProgress });
         const keepAuto = autoLoudness ? autoLoudness.checked : true;
         e.target.reset();
         if (autoLoudness) autoLoudness.checked = keepAuto;
         await refreshTracks();
         toast("Трек добавлен");
-      } catch (err) { toast(err.message, true); }
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        setUploadProgress(null);
+        if (uploadSubmitBtn) uploadSubmitBtn.disabled = false;
+      }
     });
 
     // Save global loudness target; existing volumes stay until «Пересчитать все».
