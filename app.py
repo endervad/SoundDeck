@@ -160,6 +160,31 @@ def _parse_tags(raw) -> list[str]:
     raise SoundManagerError("tags must be a list or comma-separated string", 400)
 
 
+def _parse_track_ids(raw) -> list[str]:
+    """Normalize track ids from a JSON list or comma-separated string.
+    RU: Нормализует id треков из JSON-списка или строки через запятую.
+
+    De-dupes while preserving first-seen order (multi-select can send repeats).
+    RU: Убирает дубли, сохраняя порядок первого вхождения (multi-select может слать повторы).
+    """
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        values = [str(t).strip() for t in raw if str(t).strip()]
+    elif isinstance(raw, str):
+        values = [t.strip() for t in raw.split(",") if t.strip()]
+    else:
+        raise SoundManagerError("trackIds must be a list or comma-separated string", 400)
+    seen: set[str] = set()
+    unique: list[str] = []
+    for track_id in values:
+        if track_id in seen:
+            continue
+        seen.add(track_id)
+        unique.append(track_id)
+    return unique
+
+
 def _parse_bool(raw, default: bool = False) -> bool:
     """Parse a form/JSON truthy flag (1/true/yes/on).
     RU: Парсит truthy-флаг из form/JSON (1/true/yes/on).
@@ -271,6 +296,30 @@ def _register_routes(flask_app: Flask) -> None:
             auto_loudness=auto_loudness,
         )
         return jsonify({"ok": True, "track": track}), 201
+
+    @flask_app.post("/api/tracks/bulk-tags")
+    def api_bulk_tags():
+        """Bulk add or replace tags on many library tracks (SOU-33 multi-select).
+        RU: Пакетно добавить или заменить теги у многих треков (multi-select SOU-33).
+
+        JSON body:
+          - trackIds (or track_ids): non-empty list of library ids
+          - tags: list or comma string (may be empty for replace→clear)
+          - mode: ``add`` (union merge) or ``replace`` (default; set exact list)
+
+        Missing id → 404 with no writes. Returns updated ``tracks`` in request order.
+        RU: Нет id → 404 без записи. Возвращает обновлённые ``tracks`` в порядке запроса.
+        """
+        data = request.get_json(silent=True) or {}
+        track_ids = _parse_track_ids(data.get("trackIds", data.get("track_ids")))
+        if not track_ids:
+            return _error("trackIds is required")
+        if "tags" not in data:
+            return _error("tags is required")
+        mode = data.get("mode", "replace")
+        tags = _parse_tags(data.get("tags"))
+        updated = sounds.update_tags_bulk(track_ids, tags, mode=str(mode))
+        return jsonify({"ok": True, "tracks": updated, "mode": str(mode).strip().lower() or "replace"})
 
     @flask_app.get("/api/settings")
     def api_get_settings():
@@ -527,6 +576,55 @@ def _register_routes(flask_app: Flask) -> None:
         # Queue listener kicks Discord playback when the bot is already in a VC.
         # RU: Слушатель очереди запускает воспроизведение, если бот уже в голосовом канале.
         return jsonify({"ok": True, "item": item, **queue.snapshot()}), 201
+
+    @flask_app.post("/api/queue/batch")
+    def api_enqueue_batch():
+        """Enqueue many library tracks in order (SOU-33 multi-select).
+        RU: Ставит много треков библиотеки в очередь по порядку (multi-select SOU-33).
+
+        JSON ``trackIds`` / ``track_ids`` (list or comma string). Resolves all ids
+        first (missing → 404, nothing enqueued). Then ``enqueue_many`` under one lock
+        until the pending cap; fills as many as fit (partial success is OK).
+
+        Already full with zero added → same 409 as single enqueue. One notify for
+        the whole batch so Discord pump does not wake N times.
+
+        RU: JSON ``trackIds`` / ``track_ids`` (список или строка через запятую).
+        Сначала резолвит все id (нет → 404, ничего не ставит). Затем ``enqueue_many``
+        под одним lock до лимита pending; сколько влезло — столько и ставит (частичный
+        успех ок). Уже полная и 0 добавлено → тот же 409, что одиночный enqueue.
+        Один notify на весь batch — Discord pump не будится N раз.
+        """
+        data = request.get_json(silent=True) or {}
+        track_ids = _parse_track_ids(data.get("trackIds", data.get("track_ids")))
+        if not track_ids:
+            return _error("trackIds is required")
+        # Resolve every id before mutating the queue (fail closed on bad ids).
+        # RU: Резолвим каждый id до изменения очереди (fail-closed при плохих id).
+        tracks: list[dict] = []
+        for track_id in track_ids:
+            track = sounds.get_track(track_id)
+            if track is None:
+                return _error(f"Track not found: {track_id}", 404)
+            tracks.append(track)
+        items = queue.enqueue_many(tracks)
+        requested = len(tracks)
+        enqueued = len(items)
+        skipped = requested - enqueued
+        if enqueued == 0:
+            # Same reject payload as POST /api/queue when pending is already full.
+            # RU: Тот же отказ, что POST /api/queue, когда pending уже полная.
+            return _queue_full_response(QueueFullError(max_size=queue.max_size))
+        return jsonify(
+            {
+                "ok": True,
+                "items": items,
+                "enqueued": enqueued,
+                "requested": requested,
+                "skippedDueToCap": skipped,
+                **queue.snapshot(),
+            }
+        ), 201
 
     @flask_app.post("/api/queue/random")
     def api_enqueue_random():

@@ -269,6 +269,49 @@
       color: var(--muted);
       font-size: 0.78rem;
     }
+
+    /* Multi-select bar + per-row checkbox (SOU-33).
+       RU: Панель multi-select + checkbox в строке (SOU-33). */
+    .selection-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 10px;
+      padding: 10px 0 0;
+    }
+    .selection-bar[hidden] { display: none !important; }
+    .selection-bar .selection-count {
+      color: var(--muted);
+      font-size: 0.85rem;
+      margin-right: 4px;
+    }
+    .item.selected {
+      background: rgba(61, 184, 160, 0.08);
+      border-radius: 10px;
+      margin: 0 -6px;
+      padding-left: 6px;
+      padding-right: 6px;
+    }
+    .item-select {
+      display: flex;
+      align-items: flex-start;
+      padding-top: 2px;
+    }
+    .item-select input[type="checkbox"] {
+      width: 1.05rem;
+      height: 1.05rem;
+      accent-color: #3db8a0;
+      cursor: pointer;
+    }
+    /* Library rows only — queue keeps the 2-column .item grid.
+       RU: Только строки библиотеки — очередь остаётся на 2-колоночном .item. */
+    #track-list .item {
+      grid-template-columns: auto 1fr auto;
+    }
+    #track-list .item.empty-hint {
+      grid-template-columns: 1fr;
+    }
     .item .volume-row {
       display: flex;
       flex-wrap: wrap;
@@ -425,6 +468,16 @@
             </div>
           </div>
         </div>
+        <!-- Multi-select: batch enqueue + bulk add/replace tags (SOU-33).
+             RU: Multi-select: пакетный enqueue + пакетное add/replace тегов (SOU-33). -->
+        <div class="selection-bar" id="selection-bar" hidden>
+          <span class="selection-count" id="selection-count">Выбрано: 0</span>
+          <button id="btn-select-all-visible" class="ghost" type="button" title="Select all visible">Выбрать все</button>
+          <button id="btn-clear-selection" class="ghost" type="button" title="Clear selection">Снять выбор</button>
+          <button id="btn-enqueue-selected" class="primary" type="button" title="Enqueue selected">В очередь</button>
+          <button id="btn-add-tags-selected" type="button" title="Add tags to selected">Добавить теги</button>
+          <button id="btn-replace-tags-selected" type="button" title="Replace tags on selected">Заменить теги</button>
+        </div>
         <ul id="track-list" class="list"></ul>
       </section>
 
@@ -539,6 +592,8 @@
     let availableTagsCache = [];
     /** Selected filter tags (OR-match). RU: Выбранные теги фильтра (ИЛИ). */
     let selectedFilterTags = [];
+    /** Library multi-select ids (SOU-33). RU: Id выбранных треков библиотеки (SOU-33). */
+    let selectedTrackIds = new Set();
     let textModalResolver = null;
 
     // Rotating backgrounds: timer + optional advance on track change.
@@ -574,6 +629,13 @@
     const trackSortSelect = document.getElementById("track-sort");
     const tagFilterChips = document.getElementById("tag-filter-chips");
     const btnClearTagFilter = document.getElementById("btn-clear-tag-filter");
+    const selectionBar = document.getElementById("selection-bar");
+    const selectionCount = document.getElementById("selection-count");
+    const btnSelectAllVisible = document.getElementById("btn-select-all-visible");
+    const btnClearSelection = document.getElementById("btn-clear-selection");
+    const btnEnqueueSelected = document.getElementById("btn-enqueue-selected");
+    const btnAddTagsSelected = document.getElementById("btn-add-tags-selected");
+    const btnReplaceTagsSelected = document.getElementById("btn-replace-tags-selected");
 
     function toast(message, isError = false) {
       toastEl.textContent = message;
@@ -679,15 +741,111 @@
       }
     }
 
+    /**
+     * Sync selection bar visibility/count; prune ids no longer in the library.
+     * RU: Синхронизирует панель выбора/счётчик; убирает id, которых нет в библиотеке.
+     */
+    function updateSelectionBar() {
+      const known = new Set((tracksCache || []).map(t => t.id));
+      for (const id of [...selectedTrackIds]) {
+        if (!known.has(id)) selectedTrackIds.delete(id);
+      }
+      const n = selectedTrackIds.size;
+      selectionCount.textContent = `Выбрано: ${n}`;
+      // Keep the bar visible whenever the library has rows (so «Выбрать все» is reachable).
+      // RU: Панель видна, пока в библиотеке есть строки (чтобы «Выбрать все» был доступен).
+      selectionBar.hidden = !(tracksCache && tracksCache.length);
+      btnEnqueueSelected.disabled = n === 0;
+      btnAddTagsSelected.disabled = n === 0;
+      btnReplaceTagsSelected.disabled = n === 0;
+      btnClearSelection.disabled = n === 0;
+    }
+
+    /**
+     * Bulk enqueue selected tracks via POST /api/queue/batch (respects pending cap).
+     * RU: Пакетный enqueue выбранных через POST /api/queue/batch (учитывает лимит pending).
+     */
+    async function enqueueSelectedTracks() {
+      const trackIds = [...selectedTrackIds];
+      if (!trackIds.length) return;
+      try {
+        const data = await api("/api/queue/batch", {
+          method: "POST",
+          body: JSON.stringify({ trackIds }),
+        });
+        await refreshQueue();
+        const enqueued = data.enqueued || 0;
+        const skipped = data.skippedDueToCap || 0;
+        if (skipped > 0) {
+          toast(`В очередь: ${enqueued} из ${data.requested} (лимит ${data.maxSize})`);
+        } else {
+          toast(enqueued === 1 ? "Добавлено в очередь" : `В очередь: ${enqueued}`);
+        }
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    /**
+     * Bulk add or replace tags on the current selection (SOU-33).
+     * RU: Пакетно добавить или заменить теги у текущего выбора (SOU-33).
+     */
+    async function bulkTagsSelected(mode) {
+      const trackIds = [...selectedTrackIds];
+      if (!trackIds.length) return;
+      const isAdd = mode === "add";
+      const next = await askText({
+        title: isAdd ? "Добавить теги" : "Заменить теги",
+        label: "Теги через запятую",
+        value: "",
+      });
+      if (next == null) return;
+      const tags = next.split(",").map(s => s.trim()).filter(Boolean);
+      if (isAdd && !tags.length) {
+        toast("Укажите хотя бы один тег", true);
+        return;
+      }
+      try {
+        await api("/api/tracks/bulk-tags", {
+          method: "POST",
+          body: JSON.stringify({ trackIds, tags, mode }),
+        });
+        await refreshTracks();
+        toast(isAdd ? "Теги добавлены" : "Теги заменены");
+      } catch (e) {
+        toast(e.message, true);
+      }
+    }
+
+    function clearTrackSelection() {
+      selectedTrackIds.clear();
+      updateSelectionBar();
+      // Re-render checkboxes without a full library refetch.
+      // RU: Перерисовываем checkbox без полного refetch библиотеки.
+      for (const li of trackList.querySelectorAll(".item[data-track-id]")) {
+        li.classList.remove("selected");
+        const box = li.querySelector('input[data-act="select"]');
+        if (box) box.checked = false;
+      }
+    }
+
     function renderTracks(tracks) {
       tracksCache = tracks;
       trackList.innerHTML = "";
       if (!tracks.length) {
+        selectedTrackIds.clear();
+        updateSelectionBar();
         const filtered = selectedFilterTags.length > 0;
         trackList.innerHTML = filtered
-          ? '<li class="item"><div><div class="name">Нет треков с выбранными тегами</div><div class="meta">Сбросьте фильтр или выберите другие теги</div></div></li>'
-          : '<li class="item"><div><div class="name">Библиотека пуста</div><div class="meta">Загрузите первый трек</div></div></li>';
+          ? '<li class="item empty-hint"><div><div class="name">Нет треков с выбранными тегами</div><div class="meta">Сбросьте фильтр или выберите другие теги</div></div></li>'
+          : '<li class="item empty-hint"><div><div class="name">Библиотека пуста</div><div class="meta">Загрузите первый трек</div></div></li>';
         return;
+      }
+      // Drop selections that disappeared (delete / filter refresh of cache).
+      // RU: Убираем выбор исчезнувших (delete / обновление кэша фильтра).
+      const known = new Set(tracks.map(t => t.id));
+      for (const id of [...selectedTrackIds]) {
+        if (!known.has(id)) selectedTrackIds.delete(id);
       }
       for (const t of tracks) {
         const tags = Array.isArray(t.tags) ? t.tags : [];
@@ -697,9 +855,14 @@
         // Volume stored as 0.0–2.0; slider uses percent 0–200.
         // RU: Громкость хранится как 0.0–2.0; слайдер в процентах 0–200.
         const volumePct = Math.round(clampVolume(t.volume) * 100);
+        const selected = selectedTrackIds.has(t.id);
         const li = document.createElement("li");
-        li.className = "item";
+        li.className = selected ? "item selected" : "item";
+        li.dataset.trackId = t.id;
         li.innerHTML = `
+          <div class="item-select">
+            <input type="checkbox" data-act="select" aria-label="Select track" ${selected ? "checked" : ""}>
+          </div>
           <div>
             <div class="name">${escapeHtml(t.nickname || t.title)}</div>
             <div class="meta">#${t.index} · ${escapeHtml(t.originalName)} · id ${escapeHtml(t.id.slice(0, 8))}…</div>
@@ -717,6 +880,13 @@
             <button type="button" data-act="tags">Tags</button>
             <button type="button" data-act="delete" class="danger">Delete</button>
           </div>`;
+        const selectBox = li.querySelector('[data-act="select"]');
+        selectBox.onchange = () => {
+          if (selectBox.checked) selectedTrackIds.add(t.id);
+          else selectedTrackIds.delete(t.id);
+          li.classList.toggle("selected", selectBox.checked);
+          updateSelectionBar();
+        };
         const volInput = li.querySelector('[data-act="volume"]');
         const volLabel = li.querySelector('[data-act="volume-label"]');
         // Live label only — persist on change (not every input tick).
@@ -801,6 +971,7 @@
               previewTitle.textContent = "Ничего не выбрано";
             }
             await api(`/api/tracks/${t.id}`, { method: "DELETE" });
+            selectedTrackIds.delete(t.id);
             await refreshTracks();
             await refreshQueue();
             toast("Удалено");
@@ -808,6 +979,7 @@
         };
         trackList.appendChild(li);
       }
+      updateSelectionBar();
     }
 
     /**
@@ -1063,6 +1235,28 @@
       selectedFilterTags = [];
       syncAutoFillTagsFromFilter().catch(() => {});
       refreshTracks().catch(e => toast(e.message, true));
+    });
+
+    // Multi-select toolbar (SOU-33): select-all / clear / batch enqueue / bulk tags.
+    // RU: Панель multi-select (SOU-33): выбрать все / снять / пакетный enqueue / пакетные теги.
+    btnSelectAllVisible.addEventListener("click", () => {
+      for (const t of tracksCache || []) selectedTrackIds.add(t.id);
+      for (const li of trackList.querySelectorAll(".item[data-track-id]")) {
+        li.classList.add("selected");
+        const box = li.querySelector('input[data-act="select"]');
+        if (box) box.checked = true;
+      }
+      updateSelectionBar();
+    });
+    btnClearSelection.addEventListener("click", () => clearTrackSelection());
+    btnEnqueueSelected.addEventListener("click", () => {
+      enqueueSelectedTracks().catch(e => toast(e.message, true));
+    });
+    btnAddTagsSelected.addEventListener("click", () => {
+      bulkTagsSelected("add").catch(e => toast(e.message, true));
+    });
+    btnReplaceTagsSelected.addEventListener("click", () => {
+      bulkTagsSelected("replace").catch(e => toast(e.message, true));
     });
 
     async function refreshQueue() {

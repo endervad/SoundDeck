@@ -773,6 +773,86 @@ class SoundManager:
         assert track is not None
         return track
 
+    @staticmethod
+    def _normalize_tag_list(tags: list[str] | None) -> list[str]:
+        """Strip empties and de-dupe tags case-insensitively (first spelling wins).
+        RU: Убирает пустые и дубли тегов без учёта регистра (первая форма побеждает).
+        """
+        unique: list[str] = []
+        seen: set[str] = set()
+        for raw in tags or []:
+            text = str(raw).strip()
+            if not text:
+                continue
+            fold = text.casefold()
+            if fold in seen:
+                continue
+            seen.add(fold)
+            unique.append(text)
+        return unique
+
+    def add_tags(self, track_id: str, tags: list[str] | None) -> dict[str, Any]:
+        """Merge tags onto a track (union; case-insensitive; existing spelling kept).
+        RU: Добавляет теги к треку (объединение; без учёта регистра; старое написание сохраняется).
+
+        Empty input leaves tags unchanged. Missing track → SoundManagerError 404.
+        RU: Пустой ввод не меняет теги. Нет трека → SoundManagerError 404.
+        """
+        track = self.get_track(track_id)
+        if track is None:
+            raise SoundManagerError("Track not found", 404)
+        incoming = self._normalize_tag_list(tags)
+        if not incoming:
+            return track
+        existing = [str(t).strip() for t in (track.get("tags") or []) if str(t).strip()]
+        fold_seen = {t.casefold() for t in existing}
+        merged = list(existing)
+        for tag in incoming:
+            fold = tag.casefold()
+            if fold in fold_seen:
+                continue
+            fold_seen.add(fold)
+            merged.append(tag)
+        return self.update_tags(track_id, merged)
+
+    def update_tags_bulk(
+        self,
+        track_ids: list[str],
+        tags: list[str] | None,
+        *,
+        mode: str = "replace",
+    ) -> list[dict[str, Any]]:
+        """Bulk add or replace tags for many track ids (SOU-33).
+        RU: Пакетное добавление или замена тегов для многих id (SOU-33).
+
+        ``mode`` is ``replace`` (set exact list) or ``add`` (union merge).
+        Validates every id exists before writing; first missing → 404 (no partial write).
+        RU: ``mode`` — ``replace`` (точный список) или ``add`` (объединение).
+        Проверяет все id до записи; первый отсутствующий → 404 (без частичной записи).
+        """
+        mode_key = (mode or "replace").strip().lower()
+        if mode_key not in {"add", "replace"}:
+            raise SoundManagerError("mode must be 'add' or 'replace'", 400)
+        ids = [str(t).strip() for t in track_ids if str(t).strip()]
+        if not ids:
+            raise SoundManagerError("trackIds is required", 400)
+        # Fail closed: resolve all tracks first so we never half-apply.
+        # RU: Fail-closed: сначала резолвим все треки, чтобы не применить наполовину.
+        resolved: list[dict[str, Any]] = []
+        for track_id in ids:
+            track = self.get_track(track_id)
+            if track is None:
+                raise SoundManagerError(f"Track not found: {track_id}", 404)
+            resolved.append(track)
+        tag_list = self._normalize_tag_list(tags)
+        updated: list[dict[str, Any]] = []
+        for track in resolved:
+            if mode_key == "add":
+                updated.append(self.add_tags(track["id"], tag_list))
+            else:
+                updated.append(self.update_tags(track["id"], tag_list))
+        return updated
+
     def update_volume(self, track_id: str, volume: Any) -> dict[str, Any]:
         """Set per-track playback volume (clamped 0.0–2.0).
         RU: Задаёт громкость трека (ограничение 0.0–2.0).

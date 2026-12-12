@@ -295,6 +295,158 @@ def test_queue_enqueue_rejects_when_full(flask_client):
     assert rbody["maxSize"] == 15
     assert len(flask_client.get("/api/queue").get_json()["queue"]) == 15
 
+    # Batch enqueue also 409s when already full (zero added).
+    # RU: Пакетный enqueue тоже даёт 409, когда уже полная (0 добавлено).
+    batch_full = flask_client.post(
+        "/api/queue/batch",
+        json={"trackIds": [track["id"]]},
+    )
+    assert batch_full.status_code == 409
+    assert batch_full.get_json()["error"] == QUEUE_FULL_ERROR_RU
+    assert batch_full.get_json()["code"] == "queue_full"
+
+
+def test_queue_batch_enqueue_partial_cap(flask_client):
+    """POST /api/queue/batch enqueues in order and stops at the pending cap.
+    RU: POST /api/queue/batch ставит по порядку и останавливается на лимите pending.
+
+    Partial success returns 201 with enqueued/skippedDueToCap; missing id → 404
+    before any enqueue; empty trackIds → 400.
+    RU: Частичный успех → 201 с enqueued/skippedDueToCap; нет id → 404 до enqueue;
+    пустой trackIds → 400.
+    """
+    from queue_service import DEFAULT_MAX_QUEUE_SIZE
+
+    a = _upload(flask_client, filename="a.wav", nickname="A").get_json()["track"]
+    b = _upload(flask_client, filename="b.wav", nickname="B").get_json()["track"]
+    c = _upload(flask_client, filename="c.wav", nickname="C").get_json()["track"]
+
+    missing = flask_client.post("/api/queue/batch", json={})
+    assert missing.status_code == 400
+    assert "trackIds" in missing.get_json()["error"]
+
+    bad = flask_client.post(
+        "/api/queue/batch",
+        json={"trackIds": [a["id"], "missing-id"]},
+    )
+    assert bad.status_code == 404
+    assert flask_client.get("/api/queue").get_json()["queue"] == []
+
+    # Fill all but one slot, then ask for three — only one should land.
+    # RU: Заполняем все слоты кроме одного, просим три — встанет только один.
+    for _ in range(DEFAULT_MAX_QUEUE_SIZE - 1):
+        assert flask_client.post("/api/queue", json={"trackId": a["id"]}).status_code == 201
+
+    res = flask_client.post(
+        "/api/queue/batch",
+        json={"trackIds": [a["id"], b["id"], c["id"]]},
+    )
+    assert res.status_code == 201
+    body = res.get_json()
+    assert body["ok"] is True
+    assert body["requested"] == 3
+    assert body["enqueued"] == 1
+    assert body["skippedDueToCap"] == 2
+    assert len(body["items"]) == 1
+    assert body["items"][0]["trackId"] == a["id"]
+    assert len(body["queue"]) == DEFAULT_MAX_QUEUE_SIZE
+    assert body["maxSize"] == DEFAULT_MAX_QUEUE_SIZE
+
+    # Happy path on a cleared queue: all selected ids enqueue in order (deduped).
+    # RU: Happy path на очищенной очереди: все выбранные id встают по порядку (без дублей).
+    flask_client.post("/api/queue/clear")
+    full = flask_client.post(
+        "/api/queue/batch",
+        json={"trackIds": [c["id"], b["id"], c["id"], a["id"]]},
+    )
+    assert full.status_code == 201
+    fbody = full.get_json()
+    assert fbody["enqueued"] == 3
+    assert fbody["requested"] == 3
+    assert fbody["skippedDueToCap"] == 0
+    assert [item["trackId"] for item in fbody["items"]] == [c["id"], b["id"], a["id"]]
+
+
+def test_bulk_tags_add_and_replace(flask_client):
+    """POST /api/tracks/bulk-tags supports add (union) and replace modes.
+    RU: POST /api/tracks/bulk-tags поддерживает режимы add (объединение) и replace.
+
+    Missing id fails closed (no partial write). Invalid mode → 400.
+    RU: Нет id — fail-closed (без частичной записи). Неверный mode → 400.
+    """
+    a = _upload(flask_client, filename="a.wav", nickname="A", tags="sfx").get_json()["track"]
+    b = _upload(flask_client, filename="b.wav", nickname="B", tags="meme").get_json()["track"]
+
+    bad_mode = flask_client.post(
+        "/api/tracks/bulk-tags",
+        json={"trackIds": [a["id"]], "tags": ["x"], "mode": "merge"},
+    )
+    assert bad_mode.status_code == 400
+
+    missing = flask_client.post(
+        "/api/tracks/bulk-tags",
+        json={"trackIds": [a["id"], "nope"], "tags": ["live"], "mode": "add"},
+    )
+    assert missing.status_code == 404
+    listed = {t["id"]: t for t in flask_client.get("/api/tracks").get_json()["tracks"]}
+    assert listed[a["id"]]["tags"] == ["sfx"]
+    assert listed[b["id"]]["tags"] == ["meme"]
+
+    added = flask_client.post(
+        "/api/tracks/bulk-tags",
+        json={"trackIds": [a["id"], b["id"]], "tags": ["live", "SFX"], "mode": "add"},
+    )
+    assert added.status_code == 200
+    tracks = {t["id"]: t for t in added.get_json()["tracks"]}
+    # Existing "sfx" spelling kept; "SFX" not duplicated; "live" appended.
+    # RU: Старое написание "sfx" сохраняется; "SFX" не дублируется; "live" добавляется.
+    assert tracks[a["id"]]["tags"] == ["sfx", "live"]
+    assert tracks[b["id"]]["tags"] == ["meme", "live", "SFX"]
+
+    replaced = flask_client.post(
+        "/api/tracks/bulk-tags",
+        json={"trackIds": [a["id"], b["id"]], "tags": ["pack"], "mode": "replace"},
+    )
+    assert replaced.status_code == 200
+    assert replaced.get_json()["mode"] == "replace"
+    for t in replaced.get_json()["tracks"]:
+        assert t["tags"] == ["pack"]
+
+    cleared = flask_client.post(
+        "/api/tracks/bulk-tags",
+        json={"trackIds": [a["id"]], "tags": [], "mode": "replace"},
+    )
+    assert cleared.status_code == 200
+    assert cleared.get_json()["tracks"][0]["tags"] == []
+
+
+def test_multi_select_ui_contract(flask_client):
+    """Index exposes library multi-select bar wired to batch enqueue + bulk tags.
+    RU: Главная показывает панель multi-select, связанную с batch enqueue + bulk tags.
+
+    Contract: selection bar ids, checkbox data-act, API paths, and mode strings.
+    RU: Контракт: id панели выбора, data-act checkbox, пути API и строки mode.
+    """
+    html = flask_client.get("/").data.decode("utf-8")
+    assert 'id="selection-bar"' in html
+    assert 'id="btn-enqueue-selected"' in html
+    assert 'id="btn-add-tags-selected"' in html
+    assert 'id="btn-replace-tags-selected"' in html
+    assert 'id="btn-select-all-visible"' in html
+    assert 'id="btn-clear-selection"' in html
+    assert 'data-act="select"' in html
+    assert "/api/queue/batch" in html
+    assert "/api/tracks/bulk-tags" in html
+    assert 'bulkTagsSelected("add")' in html
+    assert 'bulkTagsSelected("replace")' in html
+    assert "JSON.stringify({ trackIds, tags, mode })" in html
+    assert "selectedTrackIds" in html
+    assert "enqueueSelectedTracks" in html
+    assert "bulkTagsSelected" in html
+    assert "В очередь" in html
+    assert "Добавить теги" in html
+    assert "Заменить теги" in html
+
 
 def test_queue_random_empty_library(flask_client):
     """POST /api/queue/random returns 404 when the library has no tracks.

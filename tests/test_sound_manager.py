@@ -97,6 +97,48 @@ def test_update_tags(sound_manager, sample_track):
     assert updated["tags"] == ["a", "b"]
 
 
+def test_add_tags_merges_case_insensitively(sound_manager, sample_track):
+    """add_tags unions new tags without duplicating case variants.
+    RU: add_tags объединяет теги без дублей вариантов регистра.
+    """
+    sound_manager.update_tags(sample_track["id"], ["Sfx", "meme"])
+    updated = sound_manager.add_tags(sample_track["id"], ["sfx", "live", "LIVE"])
+    assert updated["tags"] == ["Sfx", "meme", "live"]
+
+
+def test_update_tags_bulk_add_and_replace(sound_manager, wav_file_storage):
+    """update_tags_bulk add/replace many tracks; missing id fails closed.
+    RU: update_tags_bulk add/replace многих треков; нет id — fail-closed.
+    """
+    a = sound_manager.add_track(wav_file_storage("a.wav"), nickname="A", tags=["sfx"])
+    b = sound_manager.add_track(wav_file_storage("b.wav"), nickname="B", tags=["meme"])
+
+    with pytest.raises(SoundManagerError) as exc:
+        sound_manager.update_tags_bulk([a["id"], "missing"], ["x"], mode="add")
+    assert exc.value.status_code == 404
+    assert sound_manager.get_track(a["id"])["tags"] == ["sfx"]
+
+    with pytest.raises(SoundManagerError) as bad_mode:
+        sound_manager.update_tags_bulk([a["id"]], ["x"], mode="merge")
+    assert bad_mode.value.status_code == 400
+
+    added = sound_manager.update_tags_bulk(
+        [a["id"], b["id"]],
+        ["live", "SFX"],
+        mode="add",
+    )
+    by_id = {t["id"]: t for t in added}
+    assert by_id[a["id"]]["tags"] == ["sfx", "live"]
+    assert by_id[b["id"]]["tags"] == ["meme", "live", "SFX"]
+
+    replaced = sound_manager.update_tags_bulk(
+        [a["id"], b["id"]],
+        ["pack"],
+        mode="replace",
+    )
+    assert all(t["tags"] == ["pack"] for t in replaced)
+
+
 def test_update_volume_clamps_and_persists(sound_manager, sample_track):
     """update_volume clamps to 0–2 and persists on get/list.
     RU: update_volume ограничивает 0–2 и сохраняется в get/list.
